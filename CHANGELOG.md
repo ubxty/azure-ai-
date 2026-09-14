@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 
 ---
 
+## [2.3.0] - 2026-09-14
+
+### Added
+- **`AzureManager::generateImage($deploymentId, $prompt, ?ImageGenerationOptions, ?$connection)`** — T2I call against the OpenAI Image data-plane. Resolves alias, gates on `image_generation` capability, defaults `n = max(1, (int) ($options->n ?? 1))`.
+- **`AzureManager::editImage($deploymentId, $prompt, $sourceImagePath, ?$maskPath, ?ImageGenerationOptions, ?$connection)`** — multipart upload via `Http::attach('image[]', …)` plus optional `mask`. `input_fidelity` is forwarded for `gpt-image-1` series and skipped for `gpt-image-1-mini`.
+- **`AzureManager::variationImage($deploymentId, $sourceImagePath, ?ImageGenerationOptions, ?$connection)`** — source-only multipart upload.
+- **Foundry provider routes** — Black Forest Labs (`/providers/blackforestlabs/v1/...`) and Microsoft MAI (`/providers/microsoft/v1/...`) handled by the BFL / MAI provider-specific body builders. Multi-reference support for FLUX.2-pro (8 refs) and FLUX.2-flex (10 refs).
+- **`AzureEndpointResolver::imagesUrl($endpoint, $deploymentId, $apiVersion)`** and **`imagesEditUrl(...)`** — traditional data-plane URL builders with `?api-version=`; v1 endpoints return the path without the query string.
+- **`azure:image` Artisan command** — `{prompt} {--model} {--operation=generate} {--source} {--mask} {--size} {--quality} {--count} {--output-format} {--background} {--input-fidelity} {--out} {--disk} {--connection} {--persist}`. Persists images to `core-ai.storage.disk / dir`; reports `[OK] {deployment_id} → {path} ({n}× image, ${cost})` per file.
+- **`AzureClient::extractFriendlyError()` mapping** — added image-gen failure substitutions: `contentFilter` / `content_policy_violation` → "content filter flagged the image"; `InvalidPayload` → "check size, quality, output_format, n range"; `DeploymentNotFound` → "deployment not found, check the deployment name".
+- **`AzureInvoked` envelope** — new `operation`, `imageCount`, `savedPath`, `mimeType` keys flow through transparently (BC subclass of `AiInvoked`).
+- **`AzureAiServiceProvider`** — registers `Commands\ImageCommand` in `boot()`.
+- **Catalogue entries** — the 14 image-gen model entries from core-ai's `core-ai.azure_ai.models.default` resolve via `config('core-ai.azure_ai.models.default')` automatically.
+- **README** — new "Image Generation" section with generate / edit / variation examples, the CLI command, and the REPL `/gen` / `/edit` / `/variation` subcommands.
+
+### Tests
+- `tests/Feature/ImageGenerationTest` — `Http::fake(['*/images/generations*' => Http::response(['created'=>..., 'data'=>[['b64_json'=>'...']]])])`; asserts bytes, persistence, cost, `AzureInvoked` event. Multipart assertion on edit endpoints. Capability-gate test.
+
+---
+
 ## [2.2.7] - 2026-07-24
 
 ### Fixed
