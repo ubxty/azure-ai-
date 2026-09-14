@@ -9,6 +9,8 @@ use Ubxty\AzureAi\Client\AzureCredentialManager;
 use Ubxty\AzureAi\Client\AzureEndpointResolver;
 use Ubxty\AzureAi\Events\AzureInvoked;
 use Ubxty\AzureAi\Exceptions\AzureException;
+use Ubxty\CoreAi\Contracts\ImageGenerationOptions;
+use Ubxty\CoreAi\Contracts\ImageResult;
 use Ubxty\CoreAi\Exceptions\ConfigurationException;
 use Ubxty\CoreAi\Manager\AbstractAiManager;
 use Ubxty\CoreAi\Models\ModelSpecResolver;
@@ -107,6 +109,46 @@ class AzureManager extends AbstractAiManager
             $maxTokens, $temperature, $connection, $cachePointsOverride,
             null, $onChunk,
         );
+    }
+
+    // ─────────────────────────────────────────────────────────
+    //  v2.3 — image generation (generate/edit/variation)
+    //
+    //  Thin pass-throughs to AzureClient. Wire format and request
+    //  shaping lives there; cost / persistence / event / cache fire
+    //  from AbstractAiManager::generateImage/editImage/variationImage
+    //  before they reach these hooks.
+    // ─────────────────────────────────────────────────────────
+
+    protected function performGenerateImage(
+        string $modelId,
+        string $prompt,
+        ?string $sourceImagePath,
+        ?string $maskPath,
+        ImageGenerationOptions $options,
+        ?string $connection,
+    ): ImageResult {
+        return $this->client($connection)->generateImage($modelId, $prompt, $options, $connection);
+    }
+
+    protected function performEditImage(
+        string $modelId,
+        string $prompt,
+        string $sourceImagePath,
+        ?string $maskPath,
+        ImageGenerationOptions $options,
+        ?string $connection,
+    ): ImageResult {
+        return $this->client($connection)->editImage($modelId, $prompt, $sourceImagePath, $maskPath, $options, $connection);
+    }
+
+    protected function performVariationImage(
+        string $modelId,
+        string $sourceImagePath,
+        ImageGenerationOptions $options,
+        ?string $connection,
+    ): ImageResult {
+        return $this->client($connection)->variationImage($modelId, $sourceImagePath, $options, $connection);
     }
 
     // ─────────────────────────────────────────────────────────
@@ -400,6 +442,31 @@ class AzureManager extends AbstractAiManager
                 keyUsed: $result['key_used'] ?? 'unknown',
             ));
         }
+    }
+
+    /**
+     * Image-gen variant of {@see fireInvokedEvent()} — propagates the
+     * image-only fields (`operation`, `imageCount`, `savedPath`, `mimeType`)
+     * to AzureInvoked listeners. Existing chat-only listeners ignore them.
+     */
+    protected function fireImageInvokedEvent(array $envelope, string $operation): void
+    {
+        if (! function_exists('event')) {
+            return;
+        }
+
+        event(new AzureInvoked(
+            modelId: $envelope['model_id'] ?? 'unknown',
+            inputTokens: $envelope['usage']['input_tokens'] ?? 0,
+            outputTokens: $envelope['usage']['output_tokens'] ?? 0,
+            cost: $envelope['cost'] ?? 0.0,
+            latencyMs: $envelope['latency_ms'] ?? 0,
+            keyUsed: $envelope['key_used'] ?? 'unknown',
+            operation: $operation,
+            imageCount: $envelope['usage']['image_count'] ?? null,
+            savedPath: $envelope['path'] ?? null,
+            mimeType: $envelope['mime'] ?? null,
+        ));
     }
 
     // ─────────────────────────────────────────────────────────

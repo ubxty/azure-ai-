@@ -27,6 +27,8 @@ class AzureEndpointResolver
         '/audio/speech',
         '/audio/transcriptions',
         '/images/generations',
+        '/images/edits',
+        '/images/variations',
     ];
 
     /**
@@ -107,6 +109,48 @@ class AzureEndpointResolver
         }
 
         return "{$base}/openai/deployments/{$deploymentId}/embeddings?api-version={$apiVersion}";
+    }
+
+    /**
+     * Build the image-generations URL for the given endpoint style.
+     */
+    public function imagesUrl(string $endpoint, string $deploymentId, string $apiVersion): string
+    {
+        $base = $this->normalize($endpoint);
+
+        if ($this->isV1($endpoint)) {
+            return "{$base}/images/generations";
+        }
+
+        return "{$base}/openai/deployments/{$deploymentId}/images/generations?api-version={$apiVersion}";
+    }
+
+    /**
+     * Build the image-edits URL for the given endpoint style.
+     */
+    public function imagesEditUrl(string $endpoint, string $deploymentId, string $apiVersion): string
+    {
+        $base = $this->normalize($endpoint);
+
+        if ($this->isV1($endpoint)) {
+            return "{$base}/images/edits";
+        }
+
+        return "{$base}/openai/deployments/{$deploymentId}/images/edits?api-version={$apiVersion}";
+    }
+
+    /**
+     * Build the image-variations URL for the given endpoint style.
+     */
+    public function imagesVariationUrl(string $endpoint, string $deploymentId, string $apiVersion): string
+    {
+        $base = $this->normalize($endpoint);
+
+        if ($this->isV1($endpoint)) {
+            return "{$base}/images/variations";
+        }
+
+        return "{$base}/openai/deployments/{$deploymentId}/images/variations?api-version={$apiVersion}";
     }
 
     /**

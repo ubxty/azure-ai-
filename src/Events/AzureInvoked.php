@@ -14,7 +14,24 @@ class AzureInvoked extends AiInvoked
         int $latencyMs,
         string $keyUsed,
         ?string $connection = null,
+        ?string $operation = null,
+        ?int $imageCount = null,
+        ?string $savedPath = null,
+        ?string $mimeType = null,
     ) {
-        parent::__construct($modelId, $inputTokens, $outputTokens, $cost, $latencyMs, $keyUsed, $connection, 'Azure OpenAI');
+        parent::__construct(
+            $modelId,
+            $inputTokens,
+            $outputTokens,
+            $cost,
+            $latencyMs,
+            $keyUsed,
+            $connection,
+            'Azure OpenAI',
+            $operation,
+            $imageCount,
+            $savedPath,
+            $mimeType,
+        );
     }
 }

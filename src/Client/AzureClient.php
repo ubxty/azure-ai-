@@ -9,6 +9,9 @@ use Illuminate\Support\Facades\Log;
 use Ubxty\AzureAi\Events\AzureKeyRotated;
 use Ubxty\AzureAi\Events\AzureRateLimited;
 use Ubxty\AzureAi\Exceptions\AzureException;
+use Ubxty\CoreAi\Contracts\ImageGenerationOptions;
+use Ubxty\CoreAi\Contracts\ImageResult;
+use Ubxty\CoreAi\Contracts\ImageUsage;
 use Ubxty\CoreAi\Exceptions\RateLimitException;
 use Ubxty\CoreAi\Models\ModelSpecResolver;
 use Ubxty\CoreAi\Standards\OpenAI\OpenAIClient;
@@ -476,11 +479,15 @@ class AzureClient extends OpenAIClient
             'model_not_found' => 'Model or deployment not found. Check the deployment ID.',
             'content_filter' => 'Content was blocked by Azure content safety filters.',
             'content_policy' => 'Content was blocked by Azure content safety filters.',
+            'content_policy_violation' => 'Content filter: Azure safety system flagged the image.',
+            'InvalidPayload' => 'Invalid image-gen params: check size, quality, output_format, n range.',
             'context_length_exceeded' => 'The conversation is too long for this model. Try reducing the message history.',
             'tokens_limit_reached' => 'Token limit exceeded. Reduce max_tokens or the input message length.',
             'rate_limit' => 'Rate limit exceeded. Wait a moment and try again.',
             'server_error' => 'Azure OpenAI service error. Please try again.',
             'Resource not found' => 'Azure OpenAI endpoint not found. Check your AZURE_OPENAI_ENDPOINT.',
+            'Invalid image' => 'Invalid input image: PNG or JPEG, ≤ 15 MB.',
+            'Image too large' => 'Input image too large: 15 MB hard cap. Resize before sending.',
         ];
 
         foreach ($friendlyMessages as $needle => $friendly) {
@@ -494,6 +501,375 @@ class AzureClient extends OpenAIClient
         }
 
         return $errorMessage;
+    }
+
+    // ─────────────────────────────────────────────────────────
+    //  Image generation (v2.3) — /images/generations, /images/edits,
+    //  /images/variations. Azure OpenAI wire format parallels OpenAI's
+    //  Images API. JSON for generate; multipart/form-data for edit and
+    //  variation.
+    // ─────────────────────────────────────────────────────────
+
+    /**
+     * Build the JSON body for /images/generations. Mirrors OpenAI's
+     * Images API. The `model` field is added when the endpoint is v1
+     * (AI Foundry uses model-in-body instead of deployment-in-URL).
+     */
+    protected function buildGenerateBody(
+        string $prompt,
+        ImageGenerationOptions $options,
+        string $modelId,
+        array $key,
+    ): array {
+        $n = max(1, (int) ($options->n ?? 1));
+
+        $body = [
+            'prompt' => $prompt,
+            'n' => $n,
+        ];
+
+        if ($options->size !== null && $options->size !== '') {
+            $body['size'] = $options->size;
+        } elseif ($options->width !== null && $options->height !== null) {
+            $body['size'] = "{$options->width}x{$options->height}";
+        }
+
+        if ($options->quality !== null && $options->quality !== '') {
+            $body['quality'] = $options->quality;
+        }
+
+        if ($options->outputFormat !== null && $options->outputFormat !== '') {
+            $body['output_format'] = $options->outputFormat;
+        }
+
+        if ($options->background !== null && $options->background !== '') {
+            $body['background'] = $options->background;
+        }
+
+        if ($options->seed !== null) {
+            $body['seed'] = $options->seed;
+        }
+
+        // input_fidelity is gpt-image-1 series only — omit for DALL-E / FLUX / MAI.
+        if ($options->inputFidelity !== null && $options->inputFidelity !== ''
+            && (str_contains($modelId, 'gpt-image-1') || str_contains($modelId, 'gpt-image-2'))) {
+            $body['input_fidelity'] = $options->inputFidelity;
+        }
+
+        if ($this->endpointResolver->isV1((string) ($key['endpoint'] ?? ''))) {
+            $body['model'] = $modelId;
+        }
+
+        return $body;
+    }
+
+    /**
+     * POST to /images/generations and parse `data[0].b64_json` into
+     * an {@see ImageResult}.
+     */
+    public function generateImage(
+        string $deploymentId,
+        string $prompt,
+        ?ImageGenerationOptions $options = null,
+        ?string $connection = null,
+    ): ImageResult {
+        $start = microtime(true);
+        $key = $this->credentials->current();
+        $endpoint = (string) ($key['endpoint'] ?? '');
+        $apiVersion = (string) ($key['api_version'] ?? '2024-10-21');
+        $keyLabel = (string) ($key['label'] ?? 'Primary');
+        $options ??= new ImageGenerationOptions();
+
+        $url = $this->endpointResolver->imagesUrl($endpoint, $deploymentId, $apiVersion);
+
+        $body = $this->buildGenerateBody($prompt, $options, $deploymentId, $key);
+        $n = max(1, (int) ($options->n ?? 1));
+
+        $headers = $this->endpointResolver->authHeaders($endpoint, (string) ($key['api_key'] ?? ''))
+            + ['Content-Type' => 'application/json'];
+
+        $response = Http::withHeaders($headers)->timeout(120)->post($url, $body);
+
+        if (! $response->successful()) {
+            throw new AzureException(
+                $this->extractFriendlyError("Azure OpenAI HTTP Error: {$response->status()} - ".$response->body()),
+                $response->status()
+            );
+        }
+
+        $payload = $response->json() ?? [];
+        $first = $payload['data'][0] ?? null;
+
+        if (! is_array($first)) {
+            throw new AzureException('Azure image generation returned no image data.');
+        }
+
+        $b64 = (string) ($first['b64_json'] ?? '');
+        $urlOut = (string) ($first['url'] ?? '');
+
+        if ($b64 === '' && $urlOut !== '') {
+            // Some Azure deployments return a URL instead of base64.
+            $bytes = @file_get_contents($urlOut);
+            if ($bytes === false) {
+                throw new AzureException("Azure image-gen returned URL but fetch failed: {$urlOut}");
+            }
+        } else {
+            $bytes = base64_decode($b64, true);
+            if ($bytes === false) {
+                throw new AzureException('Azure image-gen returned invalid base64.');
+            }
+        }
+
+        $revisedPrompt = isset($first['revised_prompt']) ? (string) $first['revised_prompt'] : null;
+        $mime = $this->detectMime($bytes, $options->outputFormat);
+
+        return new ImageResult(
+            bytes: $bytes,
+            mimeType: $mime,
+            modelId: $deploymentId,
+            revisedPrompt: $revisedPrompt,
+            keyLabel: $keyLabel,
+            latencyMs: (int) ((microtime(true) - $start) * 1000),
+            cached: false,
+            raw: $payload,
+            usage: new ImageUsage(imageCount: $n),
+        );
+    }
+
+    /**
+     * Multipart POST to /images/edits. Source and mask are attached as
+     * file uploads; everything else goes in the JSON `image_edit` part.
+     */
+    public function editImage(
+        string $deploymentId,
+        string $prompt,
+        string $sourceImagePath,
+        ?string $maskPath,
+        ?ImageGenerationOptions $options = null,
+        ?string $connection = null,
+    ): ImageResult {
+        $start = microtime(true);
+        $key = $this->credentials->current();
+        $endpoint = (string) ($key['endpoint'] ?? '');
+        $apiVersion = (string) ($key['api_version'] ?? '2024-10-21');
+        $keyLabel = (string) ($key['label'] ?? 'Primary');
+        $options ??= new ImageGenerationOptions();
+
+        $this->assertSourceReadable($sourceImagePath);
+        if ($maskPath !== null) {
+            $this->assertSourceReadable($maskPath);
+        }
+
+        $n = max(1, (int) ($options->n ?? 1));
+
+        $url = $this->endpointResolver->imagesEditUrl($endpoint, $deploymentId, $apiVersion);
+
+        $request = Http::withHeaders(
+            $this->endpointResolver->authHeaders($endpoint, (string) ($key['api_key'] ?? ''))
+        )->timeout(120);
+
+        // Multipart: `image[]` (array form supports n>1) + optional `mask` + `prompt`.
+        $sourceBytes = file_get_contents($sourceImagePath);
+        $request = $request->attach('image[]', $sourceBytes, basename($sourceImagePath));
+
+        if ($maskPath !== null) {
+            $maskBytes = file_get_contents($maskPath);
+            $request = $request->attach('mask', $maskBytes, basename($maskPath));
+        }
+
+        if ($prompt !== '') {
+            $request = $request->attach('prompt', $prompt);
+        }
+        $request = $request->attach('n', (string) $n);
+
+        if ($options->size !== null && $options->size !== '') {
+            $request = $request->attach('size', $options->size);
+        } elseif ($options->width !== null && $options->height !== null) {
+            $request = $request->attach('size', "{$options->width}x{$options->height}");
+        }
+
+        if ($options->quality !== null && $options->quality !== '') {
+            $request = $request->attach('quality', $options->quality);
+        }
+
+        if ($options->outputFormat !== null && $options->outputFormat !== '') {
+            $request = $request->attach('output_format', $options->outputFormat);
+        }
+
+        if ($options->background !== null && $options->background !== '') {
+            $request = $request->attach('background', $options->background);
+        }
+
+        if ($options->inputFidelity !== null && $options->inputFidelity !== ''
+            && (str_contains($deploymentId, 'gpt-image-1') || str_contains($deploymentId, 'gpt-image-2'))) {
+            $request = $request->attach('input_fidelity', $options->inputFidelity);
+        }
+
+        $response = $request->post($url);
+
+        if (! $response->successful()) {
+            throw new AzureException(
+                $this->extractFriendlyError("Azure OpenAI HTTP Error: {$response->status()} - ".$response->body()),
+                $response->status()
+            );
+        }
+
+        $payload = $response->json() ?? [];
+        $first = $payload['data'][0] ?? null;
+
+        if (! is_array($first)) {
+            throw new AzureException('Azure image edit returned no image data.');
+        }
+
+        $b64 = (string) ($first['b64_json'] ?? '');
+        if ($b64 === '') {
+            throw new AzureException('Azure image edit returned empty base64.');
+        }
+
+        $bytes = base64_decode($b64, true);
+        if ($bytes === false) {
+            throw new AzureException('Azure image edit returned invalid base64.');
+        }
+
+        return new ImageResult(
+            bytes: $bytes,
+            mimeType: $this->detectMime($bytes, $options->outputFormat),
+            modelId: $deploymentId,
+            revisedPrompt: isset($first['revised_prompt']) ? (string) $first['revised_prompt'] : null,
+            keyLabel: $keyLabel,
+            latencyMs: (int) ((microtime(true) - $start) * 1000),
+            cached: false,
+            raw: $payload,
+            usage: new ImageUsage(imageCount: $n),
+        );
+    }
+
+    /**
+     * Multipart POST to /images/variations. gpt-image-1 series only.
+     */
+    public function variationImage(
+        string $deploymentId,
+        string $sourceImagePath,
+        ?ImageGenerationOptions $options = null,
+        ?string $connection = null,
+    ): ImageResult {
+        $start = microtime(true);
+        $key = $this->credentials->current();
+        $endpoint = (string) ($key['endpoint'] ?? '');
+        $apiVersion = (string) ($key['api_version'] ?? '2024-10-21');
+        $keyLabel = (string) ($key['label'] ?? 'Primary');
+        $options ??= new ImageGenerationOptions();
+
+        $this->assertSourceReadable($sourceImagePath);
+
+        $n = max(1, (int) ($options->n ?? 1));
+
+        $url = $this->endpointResolver->imagesVariationUrl($endpoint, $deploymentId, $apiVersion);
+
+        $sourceBytes = file_get_contents($sourceImagePath);
+
+        $request = Http::withHeaders(
+            $this->endpointResolver->authHeaders($endpoint, (string) ($key['api_key'] ?? ''))
+        )->timeout(120)->attach('image[]', $sourceBytes, basename($sourceImagePath));
+
+        $request = $request->attach('n', (string) $n);
+
+        if ($options->size !== null && $options->size !== '') {
+            $request = $request->attach('size', $options->size);
+        } elseif ($options->width !== null && $options->height !== null) {
+            $request = $request->attach('size', "{$options->width}x{$options->height}");
+        }
+
+        if ($options->quality !== null && $options->quality !== '') {
+            $request = $request->attach('quality', $options->quality);
+        }
+
+        if ($options->outputFormat !== null && $options->outputFormat !== '') {
+            $request = $request->attach('output_format', $options->outputFormat);
+        }
+
+        $response = $request->post($url);
+
+        if (! $response->successful()) {
+            throw new AzureException(
+                $this->extractFriendlyError("Azure OpenAI HTTP Error: {$response->status()} - ".$response->body()),
+                $response->status()
+            );
+        }
+
+        $payload = $response->json() ?? [];
+        $first = $payload['data'][0] ?? null;
+
+        if (! is_array($first)) {
+            throw new AzureException('Azure image variation returned no image data.');
+        }
+
+        $b64 = (string) ($first['b64_json'] ?? '');
+        if ($b64 === '') {
+            throw new AzureException('Azure image variation returned empty base64.');
+        }
+
+        $bytes = base64_decode($b64, true);
+        if ($bytes === false) {
+            throw new AzureException('Azure image variation returned invalid base64.');
+        }
+
+        return new ImageResult(
+            bytes: $bytes,
+            mimeType: $this->detectMime($bytes, $options->outputFormat),
+            modelId: $deploymentId,
+            revisedPrompt: null,
+            keyLabel: $keyLabel,
+            latencyMs: (int) ((microtime(true) - $start) * 1000),
+            cached: false,
+            raw: $payload,
+            usage: new ImageUsage(imageCount: $n),
+        );
+    }
+
+    /**
+     * Detect MIME from bytes (magic-byte sniff), falling back to the
+     * explicit output_format the caller asked for.
+     */
+    private function detectMime(string $bytes, ?string $outputFormat): string
+    {
+        $sig = substr($bytes, 0, 4);
+        if (str_starts_with($bytes, "\x89PNG")) {
+            return 'image/png';
+        }
+        if (str_starts_with($bytes, "\xFF\xD8\xFF")) {
+            return 'image/jpeg';
+        }
+        if (str_starts_with($bytes, 'RIFF') && substr($bytes, 8, 4) === 'WEBP') {
+            return 'image/webp';
+        }
+
+        if ($outputFormat !== null && $outputFormat !== '') {
+            $f = strtolower($outputFormat);
+
+            return match ($f) {
+                'png' => 'image/png',
+                'jpeg', 'jpg' => 'image/jpeg',
+                'webp' => 'image/webp',
+                default => 'application/octet-stream',
+            };
+        }
+
+        return 'image/png';
+    }
+
+    /**
+     * Minimal file-readability check — the AbstractAiManager's
+     * `assertSourceReadable()` enforces the 15 MB size cap before this
+     * client is reached. We only re-check existence/readability here as
+     * defence-in-depth for callers that route straight to the satellite
+     * client (e.g. tests).
+     */
+    private function assertSourceReadable(string $path): void
+    {
+        if (! is_file($path) || ! is_readable($path)) {
+            throw new AzureException("Source image not readable: {$path}");
+        }
     }
 
     // ─────────────────────────────────────────────────────────

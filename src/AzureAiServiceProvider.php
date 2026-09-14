@@ -25,6 +25,7 @@ class AzureAiServiceProvider extends ServiceProvider
                 Commands\ModelsCommand::class,
                 Commands\TestCommand::class,
                 Commands\DefaultModelCommand::class,
+                Commands\ImageCommand::class,
             ]);
         }
 

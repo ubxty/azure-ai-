@@ -23,18 +23,19 @@
 10. [The `conversation()` builder](#the-conversation-builder)
 11. [Cost Optimisations (v2.1.x)](#cost-optimisations-v21x)
 12. [`embed()` — batch embeddings](#embed--batch-embeddings)
-13. [Model catalogue](#model-catalogue)
-14. [Provider filtering](#provider-filtering)
-15. [Artisan commands](#artisan-commands)
-16. [Events](#events)
-17. [Exceptions](#exceptions)
-18. [Health check](#health-check)
-19. [Documentation](#documentation)
-20. [Testing](#testing)
-21. [Contributing](#contributing)
-22. [Security](#security)
-23. [Changelog](#changelog)
-24. [License](#license)
+13. [Image Generation (v2.3)](#image-generation-v23)
+14. [Model catalogue](#model-catalogue)
+15. [Provider filtering](#provider-filtering)
+16. [Artisan commands](#artisan-commands)
+17. [Events](#events)
+18. [Exceptions](#exceptions)
+19. [Health check](#health-check)
+20. [Documentation](#documentation)
+21. [Testing](#testing)
+22. [Contributing](#contributing)
+23. [Security](#security)
+24. [Changelog](#changelog)
+25. [License](#license)
 
 ---
 
@@ -594,6 +595,139 @@ Per-row SHA256: `azure_ai_embeddings_{sha256(deployment|dimensions|text)}`. TTL:
 
 ---
 
+## Image Generation (v2.3)
+
+Text-to-image, image edit / inpaint, and image variation via the Azure OpenAI `/images/*` endpoints (gpt-image-1 series, FLUX.2, FLUX.1-Kontext-pro, MAI-Image-2.x). Bytes are auto-persisted to Laravel Storage; the same call returns the saved path and public URL.
+
+```php
+use Ubxty\AzureAi\Facades\Azure;
+use Ubxty\CoreAi\Contracts\ImageGenerationOptions;
+
+// 1. Text → image
+$env = Azure::generateImage('gpt-image-1', 'a watercolor fox in the snow');
+// [
+//   'bytes' => '…raw PNG bytes…',
+//   'path'  => 'ai-images/img-01HXY….png',
+//   'url'   => 'https://…/storage/ai-images/img-01HXY….png',
+//   'mime'  => 'image/png',
+//   'cost'  => 0.0400,
+//   'latency_ms' => 6218,
+//   'operation'  => 'generate',
+//   'usage'      => ['image_count' => 1, 'input_tokens' => 0, 'output_tokens' => 0],
+//   'model_id'   => 'gpt-image-1',
+//   'key_used'   => 'Primary',
+//   'status'     => 'success',
+// ]
+
+// 2. Edit / inpaint (multipart POST to /images/edits)
+$env = Azure::editImage(
+    'gpt-image-1',
+    'add a beach ball',
+    sourceImagePath: storage_path('photos/beach.png'),
+    maskPath: storage_path('photos/beach-mask.png'),
+);
+
+// 3. Variation (multipart POST to /images/variations)
+$env = Azure::variationImage('gpt-image-1', storage_path('photos/logo.png'));
+```
+
+### Options
+
+```php
+new ImageGenerationOptions(
+    n: 1,                       // 1..5
+    size: '1024x1024',          // 1024x1024 | 1024x1536 | 1536x1024 | auto
+    quality: 'high',            // low | medium | high | auto
+    outputFormat: 'png',        // png | jpeg | webp
+    background: 'auto',         // auto | transparent (gpt-image-1 series)
+    inputFidelity: 'high',      // low | high (gpt-image-1 series only)
+    seed: 42,
+    persist: true,              // default true
+    disk: 'public',             // override per-call
+    dir: 'ai-images',           // override per-call
+    filenamePrefix: 'img',      // default 'img'
+);
+```
+
+### Endpoint routing
+
+| Endpoint flavour | URL |
+|---|---|
+| Traditional | `POST {base}/openai/deployments/{deploymentId}/images/{generations,edits,variations}?api-version={api_version}` |
+| Foundry v1 | `POST {base}/images/{generations,edits,variations}` |
+
+`/images/edits` and `/images/variations` are multipart/form-data (image as `image[]`); `/images/generations` is JSON.
+
+### Supported deployments
+
+| Deployment | Ops | Notes |
+|---|---|---|
+| `gpt-image-1` / `gpt-image-1-mini` | generate / edit / variation | GA, `input_fidelity` supported. |
+| `gpt-image-1.5` / `gpt-image-2` | generate / edit / variation | Preview / GA respectively. |
+| `flux.2-pro` / `flux.2-flex` | generate / edit | Multi-ref up to 8/10. |
+| `flux-1-kontext-pro` | generate / edit | Character consistency. |
+| `mai-image-2.6` / `mai-image-2.5-*` | generate / edit | Up to 1.04 Mpx output. |
+
+### CLI
+
+```bash
+php artisan azure:image "a watercolor fox in the snow" --model=gpt-image-1 --size=1024x1024 --quality=high
+php artisan azure:image "add a beach ball" --operation=edit --source=storage/photos/beach.png --mask=storage/photos/mask.png
+php artisan azure:image "" --operation=variation --source=storage/photos/logo.png --count=4
+```
+
+### REPL
+
+Inside `php artisan azure:chat`, three new subcommands:
+
+```
+/gen <prompt>          # → Azure::generateImage
+/edit <path> <prompt>  # → Azure::editImage
+/variation <path>      # → Azure::variationImage
+```
+
+### Persistence
+
+Defaults to `core-ai.storage.disk` (env `CORE_AI_IMAGE_DISK`, default `public`) and `core-ai.storage.dir` (env `CORE_AI_IMAGE_DIR`, default `ai-images`). Per-call overrides via `ImageGenerationOptions::disk` / `dir` / `filenamePrefix`. Set `persist: false` to skip storage and only get the raw bytes back.
+
+### Cache
+
+Image-gen responses are cached at `azure_ai_image_cache_{sha256(model|prompt|size|seed|n)}` for `core-ai.cache.image_ttl` seconds (default 86400). Edit / variation include a SHA256 of the source image (and mask when present) in the key. Identical repeat calls return the cached bytes without hitting the wire.
+
+### Events
+
+`AzureInvoked` fires for image-gen calls with the image-specific fields populated:
+
+```php
+new AzureInvoked(
+    modelId: 'gpt-image-1',
+    inputTokens: 0,
+    outputTokens: 0,
+    cost: 0.04,
+    latencyMs: 6218,
+    keyUsed: 'Primary',
+    operation: 'generate',     // NEW (image-only)
+    imageCount: 1,             // NEW (image-only)
+    savedPath: 'ai-images/img-01H….png', // NEW (image-only)
+    mimeType: 'image/png',     // NEW (image-only)
+);
+```
+
+Existing chat-only listeners ignore the new fields (PHP named-arg BC).
+
+### Errors
+
+`AzureClient::extractFriendlyError()` maps image-gen failures to friendly messages:
+
+- `content_policy_violation` → `"Content filter: Azure safety system flagged the image."`
+- `InvalidPayload` → `"Invalid image-gen params: check size, quality, output_format, n range."`
+- `Invalid image` → `"Invalid input image: PNG or JPEG, ≤ 15 MB."`
+- `Image too large` → `"Input image too large: 15 MB hard cap. Resize before sending."`
+
+Capability gate: `generateImage('gpt-4o', 'foo')` throws `ConfigurationException` (gpt-4o is text+vision, not image-generation capable) before any HTTP call.
+
+---
+
 ## Model catalogue
 
 Config-driven since 1.1.0 — no database. See [`docs/getting-started.md`](docs/getting-started.md) §4 for the full block. The package falls back to a live `/openai/models` call when the config block is empty; Foundry v1 endpoints return `[]` for that route and the call returns 0 models gracefully.
@@ -629,7 +763,8 @@ Filter by Azure's group name (use `az resource list --resource-type Microsoft.Co
 | Command | Description |
 |---|---|
 | `azure:configure` | Interactive wizard that writes `AZURE_OPENAI_*` env vars. |
-| `azure:chat` | Multi-turn streaming chat in the terminal. |
+| `azure:chat` | Multi-turn streaming chat in the terminal (supports `/gen`, `/edit`, `/variation`). |
+| `azure:image {prompt} {--operation=…} {--source=…} {--mask=…} {--size=…} {--quality=…} {--count=…} {--persist=…}` | Generate, edit, or vary an image; auto-persists to Laravel Storage. |
 | `azure:test` | Smoke-test invocation with a chosen deployment. |
 | `azure:models` | Browse deployments (config-driven + live fallback). |
 | `azure:default-model {model?} {--connection=…}` | Set or inspect the default chat / image deployment in `.env`. |
@@ -642,7 +777,7 @@ Filter by Azure's group name (use `az resource list --resource-type Microsoft.Co
 
 | Event | Fires when |
 |---|---|
-| `AzureInvoked` | After every successful `invoke()` / `converse()` / stream complete. |
+| `AzureInvoked` | After every successful `invoke()` / `converse()` / stream complete. Image-gen calls additionally populate `operation`, `imageCount`, `savedPath`, `mimeType`. |
 | `AzureKeyRotated` | When a key is exhausted and the next key is selected. |
 | `AzureRateLimited` | When all keys fail with 429. |
 
@@ -656,6 +791,11 @@ new AzureInvoked(
     cost: 0.0021,
     latencyMs: 1842,
     keyUsed: 'Primary',
+    // image-gen only (null on chat calls):
+    operation: null,
+    imageCount: null,
+    savedPath: null,
+    mimeType: null,
 );
 ```
 
