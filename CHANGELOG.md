@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 
 ---
 
+## [2.4.0] - 2026-12-09
+
+### Added
+- **Reference images** — an edit can now carry more than one image. The image being edited goes first and the references follow, all in the same `image[]` field, so the model is told which is which by its position. A model that takes several references at once — FLUX.2 takes eight — is what this is for. The references are named in `ImageGenerationOptions::referenceImages` (core-ai 2.5.0), as absolute paths to files on disk.
+- **`AzureClient::editImage()`** sends every reference named in the options, in the order they were given.
+
+### Fixed
+- **`AzureClient::editImage()` had a required `$maskPath` where the contract has an optional one.** A child may not make an optional parameter of its parent required, so the class could not be loaded against core-ai 2.4.1 or later.
+- **`generateImage()` now refuses references instead of dropping them.** The `/images/generations` endpoint takes JSON and carries no input images, so a generate call given references is told to use the edit call instead.
+- **The 2.3.0 entry described two things that were not in the code that was tagged.** It announced Foundry provider routes for Black Forest Labs (`/providers/blackforestlabs/v1/...`) and Microsoft MAI (`/providers/microsoft/v1/...`) with provider-specific body builders, and multi-reference support of eight references for FLUX.2-pro and ten for FLUX.2-flex. Neither was there: there was no provider route of any kind, and there was no way to send more than one image. The provider routes are still not implemented — they need the real wire format, which has to be read off a live Foundry account — and multi-reference is added here.
+
+---
+
 ## [2.3.0] - 2026-09-14
 
 ### Added

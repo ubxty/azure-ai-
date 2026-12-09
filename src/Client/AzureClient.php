@@ -12,6 +12,7 @@ use Ubxty\AzureAi\Exceptions\AzureException;
 use Ubxty\CoreAi\Contracts\ImageGenerationOptions;
 use Ubxty\CoreAi\Contracts\ImageResult;
 use Ubxty\CoreAi\Contracts\ImageUsage;
+use Ubxty\CoreAi\Exceptions\ConfigurationException;
 use Ubxty\CoreAi\Exceptions\RateLimitException;
 use Ubxty\CoreAi\Models\ModelSpecResolver;
 use Ubxty\CoreAi\Standards\OpenAI\OpenAIClient;
@@ -580,6 +581,19 @@ class AzureClient extends OpenAIClient
         $keyLabel = (string) ($key['label'] ?? 'Primary');
         $options ??= new ImageGenerationOptions();
 
+        /*
+         * The generations endpoint takes JSON and carries no input
+         * images. Rather than quietly dropping the references, say so:
+         * a caller who wanted the model shown something has asked for
+         * the wrong call, and the edit call is the one that sends it.
+         */
+        if (($options->referenceImages ?? []) !== []) {
+            throw new ConfigurationException(
+                'The images/generations endpoint cannot carry input images. '
+                .'Use editImage, which sends the image being edited and its references together.'
+            );
+        }
+
         $url = $this->endpointResolver->imagesUrl($endpoint, $deploymentId, $apiVersion);
 
         $body = $this->buildGenerateBody($prompt, $options, $deploymentId, $key);
@@ -644,7 +658,7 @@ class AzureClient extends OpenAIClient
         string $deploymentId,
         string $prompt,
         string $sourceImagePath,
-        ?string $maskPath,
+        ?string $maskPath = null,
         ?ImageGenerationOptions $options = null,
         ?string $connection = null,
     ): ImageResult {
@@ -671,6 +685,18 @@ class AzureClient extends OpenAIClient
         // Multipart: `image[]` (array form supports n>1) + optional `mask` + `prompt`.
         $sourceBytes = file_get_contents($sourceImagePath);
         $request = $request->attach('image[]', $sourceBytes, basename($sourceImagePath));
+
+        /*
+         * The references the model is shown besides the image being
+         * edited. They go in the same `image[]` field, in the order they
+         * were given, so that the order the caller chose is the order
+         * the model sees.
+         */
+        foreach ($options->referenceImages ?? [] as $reference) {
+            $this->assertSourceReadable($reference);
+
+            $request = $request->attach('image[]', file_get_contents($reference), basename($reference));
+        }
 
         if ($maskPath !== null) {
             $maskBytes = file_get_contents($maskPath);

@@ -631,6 +631,36 @@ $env = Azure::editImage(
 $env = Azure::variationImage('gpt-image-1', storage_path('photos/logo.png'));
 ```
 
+### References
+
+An edit can carry more than one image. The image being edited is the
+one the model is shown first; the references are the rest — another page
+of the same comic, a colour reference, a character's face. The order is
+the order the model sees them, so the order the caller chooses is the
+order that counts.
+
+```php
+$env = Azure::editImage(
+    'gpt-image-1',
+    'redraw this page in the series style, keeping the bubbles empty',
+    sourceImagePath: storage_path('comics/page-01.jpg'),
+    referenceImages: [
+        storage_path('comics/style-reference.jpg'),
+        storage_path('comics/characters/ravi.jpg'),
+    ],
+);
+```
+
+Every reference is sent in the same `image[]` field as the image being
+edited, so the model is told which is which by its position. A model
+that takes several references at once — FLUX.2 takes eight — is the
+reason this exists.
+
+The `/images/generations` endpoint takes JSON and carries no input
+images at all. A generate call given references is refused rather than
+silently dropping them; use the edit call when the model is to be shown
+something.
+
 ### Options
 
 ```php
@@ -646,6 +676,7 @@ new ImageGenerationOptions(
     disk: 'public',             // override per-call
     dir: 'ai-images',           // override per-call
     filenamePrefix: 'img',      // default 'img'
+    referenceImages: [],        // extra images, as absolute paths (edit only)
 );
 ```
 
